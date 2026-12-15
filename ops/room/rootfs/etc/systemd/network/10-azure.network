@@ -1,0 +1,6 @@
+# The VM's synthetic NIC (the accelerated one shares its address and is left alone), by DHCP.
+[Match]
+Driver=hv_netvsc
+
+[Network]
+DHCP=ipv4

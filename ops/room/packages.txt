@@ -1,0 +1,17 @@
+# The room's own packages, on top of Ubuntu's Essential set (mmdebstrap --variant=essential), from the snapshot of
+# pins.env, without recommends. No apt, no sshd, no walinuxagent, no cloud-init: nothing here takes code or commands
+# after boot.
+systemd
+systemd-sysv
+systemd-resolved
+udev
+dbus
+ca-certificates
+netbase
+python3
+python3-cryptography
+python3-requests
+python3-jwt
+python3-construct
+# (Node, from its own tarball, needs the C++ runtime)
+libstdc++6

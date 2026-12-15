@@ -1,0 +1,37 @@
+--- a/src/boot/efi/stub.c
++++ b/src/boot/efi/stub.c
+@@ -155,7 +155,10 @@
+         /* We only allow custom command lines if we aren't in secure boot or if no cmdline was baked into
+          * the stub image.
+          * We also don't allow it if we are in confidential vms and secureboot is on. */
+-        if (secure_boot_enabled() && (have_cmdline || is_confidential_vm()))
++        /* bbroom (ops/room): a cmdline baked into the image is never replaced by the boot entry's load options,
++         * Secure Boot on or off. The room boots with Secure Boot off, where the stock condition takes the load
++         * options and measures them only into PCR 12, which the attestation token does not carry. */
++        if (have_cmdline || (secure_boot_enabled() && is_confidential_vm()))
+                 return false;
+ 
+         /* We also do a superficial check whether first character of passed command line
+@@ -374,7 +377,10 @@
+         assert(!!ret_dt_bases == !!ret_n_dt);
+         assert(!!ret_dt_filenames == !!ret_n_dt);
+ 
+-        if (!loaded_image->DeviceHandle)
++        /* bbroom (ops/room): no add-on, ever. With Secure Boot off the stub would load any *.addon.efi put on the
++         * ESP (the host can write it) and add its cmdline; one made a boot-services driver would be measured into
++         * PCR 2, not into PCR 4, which is what the vault's release policy names. */
++        if (true || !loaded_image->DeviceHandle)
+                 return EFI_SUCCESS;
+ 
+         CLEANUP_ARRAY(dt_bases, n_dt, dt_bases_free);
+@@ -642,7 +648,9 @@
+ 
+         /* SMBIOS OEM Strings data is controlled by the host admin and not covered
+          * by the VM attestation, so MUST NOT be trusted when in a confidential VM */
+-        if (!is_confidential_vm()) {
++        /* bbroom (ops/room): never, whatever is_confidential_vm() makes of the paravisor of the cloud's confidential
++         * VMs: the host writes SMBIOS, and the room's cmdline is the image's alone. */
++        if (false) {
+                 const char *extra = smbios_find_oem_string("io.systemd.stub.kernel-cmdline-extra");
+                 if (extra) {
+                         _cleanup_free_ char16_t *tmp = TAKE_PTR(cmdline), *extra16 = xstr8_to_16(extra);

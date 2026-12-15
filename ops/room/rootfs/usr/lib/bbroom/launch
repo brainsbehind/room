@@ -1,0 +1,348 @@
+#!/usr/bin/python3 -I
+"""The room's launcher (ops/room, step 5 «Запечатана кімната»), bbroom-launch.service, as root, once a boot.
+
+  1. attest: the guest attestation of this confidential VM (Microsoft's client, /usr/lib/bbroom/cvm-attestation) to our
+     attestation provider; the token carries the vTPM's PCRs (PCR 4: this image) and the vTPM's ephemeral key;
+  2. release: Key Vault is asked for the room's key with that token; it gives it only when its release policy names
+     this image's PCR 4, and only wrapped to that ephemeral key;
+  3. unwrap in the vTPM: the AES key under RSA-OAEP is opened by the vTPM in a PolicyPCR session (PCR 0-7 as they are
+     now), then the room's private key under AES-KWP; its modulus must be the one the vault named;
+  4. hand over: one frame (lib/datakeys.js roomKeyFrame: «BBROOMK1», the kid released, the PKCS#8 key) into a pipe,
+     the pipe's other end becomes descriptor 3, the process gives up root for the room's user and becomes the next
+     program (room.json «next»), with DESK_DATA_MASTER=skr:<vault>/<key>/<version> and DESK_ROOM_KEY_FD=3. The key
+     never touches a disk, an env or an argument; this process's memory is replaced by the next program's.
+  Before 4, a report: one more attestation, with a nonce of its own, written to /run/bbroom-report/report.jwt for anybody to
+  check (lib/roomreport.js, GET /api/room/attestation; BBROOM_ATTESTATION names it). Never the token the vault was asked
+  with. Without one the room goes on, and its page says it holds none.
+
+It says what happens on the console (the serial log), never a token or a key: the PCR 4 attested, the HTTP status,
+fingerprints. A refusal of the release policy is final (exit 3, systemd does not start it again); a network error or a
+role not there yet is tried again, with a pause that grows.
+"""
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import pwd
+import struct
+import sys
+import threading
+import time
+
+CONF = '/usr/lib/bbroom/room.json'
+ATTEST_LIB = '/usr/lib/bbroom/cvm-attestation'
+MAGIC = b'BBROOMK1'
+# (a folder of its own: /run/bbroom is init's, 0700, and holds the overlay behind /var; it is never opened up)
+REPORT = '/run/bbroom-report/report.jwt'
+REPORT_SECONDS = 60  # (the report's attestation is given this long: the key waits in this process meanwhile)
+REFUSED = 3
+NOT_STARTED = 4  # (the key was released and put in the pipe, and the next program did not start)
+
+
+class Refused(Exception):
+    """The vault said no for good: this image is not one the key's policy names."""
+
+
+class Fail(Exception):
+    """Something went wrong that may go right later (the network, a role being given)."""
+
+
+def b64u(s):
+    return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+
+def fp(b):
+    return hashlib.sha256(b).hexdigest()[:16]
+
+
+def say(msg, **kv):
+    line = 'bbroom-launch: ' + msg + ''.join(' %s=%s' % (k, v) for k, v in kv.items())
+    try:
+        with open('/dev/kmsg', 'w') as k:
+            k.write(line + '\n')
+    except OSError:
+        pass
+    sys.stdout.write(line + '\n')
+    sys.stdout.flush()
+
+
+def frame(kid, der):
+    """The frame lib/datakeys.js roomKeyFromFd reads: MAGIC, len(kid) u16 BE, kid, len(der) u32 BE, der."""
+    k = kid.encode('ascii')
+    if not (1 <= len(k) <= 400) or not (64 <= len(der) <= 16384):
+        raise ValueError('not a key to hand over')
+    return bytearray(MAGIC + struct.pack('>H', len(k)) + k + struct.pack('>I', len(der)) + bytes(der))
+
+
+def config(path=CONF):
+    c = json.load(open(path))
+    for k in ('variant', 'maa', 'vault', 'key', 'version', 'user', 'next'):
+        if k not in c:
+            raise ValueError('room.json has no ' + k)
+    if not isinstance(c['next'], list) or not c['next']:
+        raise ValueError('room.json: next is the next program and its arguments')
+    return c
+
+
+def kid_of(c):
+    return 'https://%s.vault.azure.net/keys/%s/%s' % (c['vault'], c['key'], c['version'])
+
+
+def master_of(c):
+    return 'skr:%s/%s/%s' % (c['vault'], c['key'], c['version'])
+
+
+def private_from_release(body, tpm_decrypt, expect_kid, rsa_len=256):
+    """The room's private key (PKCS#8 DER) out of the vault's answer to a release, with `tpm_decrypt(bytes) -> bytes`
+    the vTPM's RSA-OAEP decrypt with the ephemeral key, whose modulus is `rsa_len` bytes. -> (kid, der)"""
+    from cryptography.hazmat.primitives.keywrap import aes_key_unwrap_with_padding
+    from cryptography.hazmat.primitives.serialization import load_der_private_key
+    try:
+        payload = json.loads(b64u(body['value'].split('.')[1]))
+        key = payload['response']['key']['key']
+        hsm = json.loads(b64u(key['key_hsm']))
+    except (KeyError, ValueError, IndexError, TypeError):
+        raise Fail('the vault\'s answer is not a released key')
+    if key.get('kid') != expect_kid:
+        raise Fail('the vault released another key than the one this image names')
+    head = hsm.get('header') or {}
+    if head.get('kid') != 'TpmEphemeralEncryptionKey' or head.get('alg') != 'dir' or head.get('enc') != 'CKM_RSA_AES_KEY_WRAP':
+        raise Fail('the released key is not wrapped to the vTPM\'s ephemeral key')
+    ct = b64u(hsm['ciphertext'])
+    n_vault = b64u(key['n'])
+    aes = tpm_decrypt(ct[:rsa_len])
+    if not aes or len(aes) not in (16, 24, 32):
+        raise Fail('the vTPM did not open the wrapped AES key')
+    try:
+        der = bytearray(aes_key_unwrap_with_padding(bytes(aes), ct[rsa_len:]))
+        pk = load_der_private_key(bytes(der), password=None)
+    except Exception:
+        raise Fail('the released key does not unwrap with the AES key the vTPM opened')
+    n = pk.private_numbers().public_numbers.n
+    if n.to_bytes((n.bit_length() + 7) // 8, 'big') != n_vault.lstrip(b'\0'):
+        raise Fail('the key opened is not the one the vault named')
+    return key['kid'], der
+
+
+def nonce_in(claims, nonce):
+    """Whether the token carries this attestation's own nonce (the client's payload, as given or in base64)."""
+    got = ((claims.get('x-ms-runtime') or {}).get('client-payload') or {}).get('nonce')
+    return got in (nonce, base64.b64encode(nonce.encode()).decode())
+
+
+def attest(maa, nonce):
+    sys.path.insert(0, ATTEST_LIB)
+    import logging
+    from src.attestation_client import AttestationClient, AttestationClientParameters, Verifier
+    from src.isolation import IsolationType
+    from src.logger import Logger
+    log = Logger('bbroom').get_logger()
+    log.setLevel(logging.ERROR)
+    p = AttestationClientParameters(endpoint=maa.rstrip('/') + '/attest/AzureGuest?api-version=2020-10-01',
+                                    verifier=Verifier.MAA, isolation_type=IsolationType.SEV_SNP,
+                                    claims={'nonce': nonce})
+    tok = AttestationClient(log, p).attest_guest()
+    if not tok:
+        raise Fail('the attestation gave no token')
+    return tok.decode() if isinstance(tok, bytes) else tok
+
+
+def tpm_decrypt(wrapped):
+    """RSA-OAEP decrypt in the vTPM with the ephemeral key the attestation used: it is made again (CreatePrimary, the
+    same template and PCR policy, so the same key) and used in a PolicyPCR session; SHA-1 first, as the vault wraps."""
+    sys.path.insert(0, ATTEST_LIB)
+    import logging
+    from src.tpm_wrapper import TssWrapper
+    from src.os_info import OsInfo
+    from external.TSS_MSR.src.Tpm import TPM_ALG_ID, TPM_SE, NullSymDef, Session, TPMS_SCHEME_OAEP
+    from external.TSS_MSR.src.Crypt import Crypto as crypto
+    tss = TssWrapper(logging.getLogger('bbroom-tpm'))
+    pcr_list = OsInfo().pcr_list
+    _, handle, tpm = tss.get_ephemeral_key(pcr_list)
+    try:
+        for alg in (TPM_ALG_ID.SHA1, TPM_ALG_ID.SHA256):
+            sel = tss.get_pcr_select(pcr_list)
+            vals = tss.get_pcr_values(pcr_list)
+            s = tpm.StartAuthSession(None, None, crypto.randomBytes(20), None, TPM_SE.POLICY, NullSymDef, TPM_ALG_ID.SHA256)
+            tpm.PolicyPCR(s.handle, bytes.fromhex(tss.sha256_hash_update(vals)), sel)
+            try:
+                return bytes(tpm.withSession(Session(s.handle, s.nonceTPM)).RSA_Decrypt(handle, wrapped, TPMS_SCHEME_OAEP(alg), None))
+            except Exception:
+                try:
+                    tpm.FlushContext(s.handle)
+                except Exception:
+                    pass
+        return None
+    finally:
+        try:
+            tpm.FlushContext(handle)
+        except Exception:
+            pass
+        tpm.close()
+
+
+def http(method, url, headers, body=None, timeout=30):
+    import urllib.error
+    import urllib.request
+    r = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        resp = urllib.request.urlopen(r, timeout=timeout)
+        return resp.status, json.load(resp)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except Exception:
+            return e.code, {}
+    except (OSError, ValueError) as e:
+        raise Fail('%s %s: %s' % (method, url.split('?')[0], type(e).__name__))
+
+
+def release(c, token):
+    st, j = http('GET', 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net',
+                 {'Metadata': 'true'}, timeout=10)
+    if st != 200 or not j.get('access_token'):
+        raise Fail('the machine\'s identity gave no token for the vault (%s)' % st)
+    url = 'https://%s.vault.azure.net/keys/%s/%s/release?api-version=7.4' % (c['vault'], c['key'], c['version'])
+    body = json.dumps({'target': token, 'enc': 'CKM_RSA_AES_KEY_WRAP'}).encode()
+    st, j = http('POST', url, {'Authorization': 'Bearer ' + j['access_token'], 'Content-Type': 'application/json'}, body)
+    err = (j.get('error') or {}) if isinstance(j, dict) else {}
+    if st == 200:
+        return j
+    msg = str(err.get('message') or '')[:160]
+    # (the release policy's no is the vault's 403 with this message; a role not given yet is a 403 too, with another)
+    if st == 403 and 'does not meet key release requirements' in msg:
+        raise Refused('%s %s: %s' % (st, err.get('code'), msg))
+    raise Fail('release %s %s: %s' % (st, err.get('code'), msg))
+
+
+def hand_over(fr, argv, env, user=None):
+    """The frame into a pipe; its reading end as descriptor 3; root given up for `user`; then the next program."""
+    r, w = os.pipe()
+    try:
+        if os.write(w, bytes(fr)) != len(fr):
+            raise Fail('the pipe did not take the whole frame')
+    finally:
+        os.close(w)
+        for i in range(len(fr)):
+            fr[i] = 0
+    if r != 3:
+        os.dup2(r, 3, inheritable=True)
+        os.close(r)
+    else:
+        os.set_inheritable(3, True)
+    # (pwd and ctypes are imported with this file: the hand-over imports nothing, so a report's thread that did not
+    # answer cannot hold an import it waits for)
+    if user is not None:
+        pw = pwd.getpwnam(user)
+        os.setgroups([])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        if os.getuid() == 0 or os.geteuid() == 0:
+            raise Fail('root was not given up')
+        ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0)  # PR_SET_NO_NEW_PRIVS
+    # (nothing but the console and descriptor 3 goes on into the next program: whatever the attestation client left
+    # open, the vTPM of a report's thread that did not answer among them, is closed here, after the last import)
+    os.closerange(4, max(4, os.sysconf('SC_OPEN_MAX')))
+    os.execve(argv[0], argv, env)
+
+
+def report(c):
+    """The attestation report for anybody to check: a token of its own, with its own nonce (bbroom-report-…), written
+    to REPORT, 0444, in a folder of its own of 0755 (the room's user reads it; never init's /run/bbroom). -> its path, or None: then the room goes on without
+    one and says so (a report is for the page, never a reason to keep the room from starting)."""
+    try:
+        # (in a thread of its own, given REPORT_SECONDS: a client that never answers must not keep the room from its
+        # start with the key in this process; the thread is gone with this process's image at the hand-over)
+        got = {}
+
+        def ask():
+            try:
+                got['tok'] = attest(c['maa'], 'bbroom-report-' + os.urandom(12).hex())
+            except Exception as e:  # (said below, by its kind)
+                got['err'] = e
+        t = threading.Thread(target=ask, daemon=True)
+        t.start()
+        t.join(REPORT_SECONDS)
+        if t.is_alive():
+            raise Fail('no answer in %s s' % REPORT_SECONDS)
+        if 'err' in got:
+            raise got['err']
+        tok = got.get('tok')
+        if not isinstance(tok, str) or tok.count('.') != 2 or len(tok) > 60000:
+            raise Fail('not a token')
+        d = os.path.dirname(REPORT)
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        os.chmod(d, 0o755)
+        tmp = '%s.%d.new' % (REPORT, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o444)
+        try:
+            os.write(fd, tok.encode('ascii'))
+            os.fchmod(fd, 0o444)
+        finally:
+            os.close(fd)
+        os.replace(tmp, REPORT)
+        say('report written', file=REPORT)
+        return REPORT
+    except Exception as e:  # (the client's own errors too: say the kind, go on)
+        say('no report', why=type(e).__name__)
+        return None
+
+
+def main():
+    c = config()
+    kid = kid_of(c)
+    say('start', variant=c['variant'], key=kid)
+    pause = 2
+    for attempt in range(1, 41):
+        try:
+            nonce = 'bbroom-' + os.urandom(12).hex()
+            t0 = time.time()
+            tok = attest(c['maa'], nonce)
+            claims = json.loads(b64u(tok.split('.')[1]))
+            tee = claims.get('x-ms-isolation-tee') or {}
+            pcrs = claims.get('x-ms-azurevm-attested-pcr-values') or {}
+            say('attested', pcr4=pcrs.get('pcr4'), compliance=tee.get('x-ms-compliance-status'),
+                tee=tee.get('x-ms-attestation-type'), secureboot=claims.get('secureboot'),
+                nonce_ok=nonce_in(claims, nonce),
+                seconds=round(time.time() - t0, 2))
+            eph = [k for k in (claims.get('x-ms-runtime') or {}).get('keys', []) if k.get('kid') == 'TpmEphemeralEncryptionKey']
+            rsa_len = len(b64u(eph[0]['n'])) if eph else 256
+            t1 = time.time()
+            body = release(c, tok)
+            say('released', http=200, seconds=round(time.time() - t1, 2))
+            got_kid, der = private_from_release(body, tpm_decrypt, kid, rsa_len)
+            from cryptography.hazmat.primitives.serialization import load_der_private_key, Encoding, PublicFormat
+            spki = load_der_private_key(bytes(der), password=None).public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+            say('unwrapped in the vTPM', half=fp(spki), kid=got_kid)
+            fr = frame(got_kid, der)
+            for i in range(len(der)):
+                der[i] = 0
+            rep = report(c)
+            env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'DESK_DATA_MASTER': master_of(c), 'DESK_ROOM_KEY_FD': '3'}
+            env.update({k: str(v) for k, v in (c.get('env') or {}).items()})
+            if rep:
+                env['BBROOM_ATTESTATION'] = rep
+            say('handing over', next=c['next'][0], user=c['user'])
+            try:
+                hand_over(fr, c['next'], env, c['user'])
+            except Exception as e:
+                # Root may be given up already, and the key was released for this: not tried again here, and the unit
+                # does not restart on this exit, so a next program that cannot start never has the key released again.
+                say('the next program did not start', why=('%s: %s' % (type(e).__name__, e))[:200])
+                return NOT_STARTED
+        except Refused as e:
+            say('REFUSED: this image is not one the key is released to', why=str(e))
+            return REFUSED
+        except Fail as e:
+            say('not yet', attempt=attempt, why=str(e))
+        except Exception as e:  # (the attestation client's own errors: say the kind, try again)
+            say('not yet', attempt=attempt, why=type(e).__name__)
+        time.sleep(pause)
+        pause = min(pause * 2, 60)
+    say('gave up after 40 tries')
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

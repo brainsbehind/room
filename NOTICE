@@ -1,0 +1,9 @@
+Brains Behind: the sealed room
+Copyright 2026 The Brains Behind Authors
+
+Licensed under the Apache License, Version 2.0 (LICENSE), except:
+- ops/room/stub/bbroom-stub.patch, a change to systemd's source, which is under systemd's own license
+  (LGPL-2.1-or-later), as the code it changes.
+
+The image's build fetches, at the versions pinned in ops/room/pins.env, Ubuntu's packages, Node.js and Microsoft's
+cvm-attestation-tools (MIT); none of them is in this repository, and each comes under its own license.

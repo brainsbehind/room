@@ -1,0 +1,33 @@
+# The room (ops/room, step 5 «Запечатана кімната»): attest, have the room's key released and unwrapped in the vTPM,
+# hand it over through a pipe to the next program as the room's user (/usr/lib/bbroom/launch, room.json). The only
+# thing this image starts of its own: no sshd, no getty, no agent of the cloud.
+[Unit]
+Description=The room: attest, release the room's key, hand it over
+Wants=network-online.target srv-bb-state.mount
+After=network-online.target systemd-resolved.service srv-bb-state.mount
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/bbroom/launch
+StandardOutput=journal+console
+StandardError=journal+console
+Restart=on-failure
+RestartSec=30
+# (3: the vault's release policy said no to this image, or the next program found no room key; 2: the next program
+# found keys that do not open; 4: the next program did not start. Trying again would not change any of them, and would
+# only have the key released again)
+RestartPreventExitStatus=2 3 4
+# (every process of the unit ends with it, before a start again: the product the supervisor runs is in a process group of
+# its own, runner/serve.js, and must never outlive the supervisor that holds its release; systemd's default, said)
+KillMode=control-group
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

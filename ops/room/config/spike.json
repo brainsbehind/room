@@ -1,0 +1,9 @@
+{
+ "maa": "https://bbroomspike1.sec.attest.azure.net",
+ "vault": "kv-bb-room-spike1",
+ "key": "room-key-2",
+ "version": "4900cca637c14125bbd6c1c0229be6ec",
+ "user": "bb",
+ "next": ["/opt/node/bin/node", "/usr/lib/bbroom/check/room-open.js"],
+ "env": {"DESK_HOME": "/srv/bb/state"}
+}

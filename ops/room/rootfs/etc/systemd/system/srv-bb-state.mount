@@ -1,0 +1,10 @@
+# The room's state disk: the partition named bbroom-state of a data disk. Read only in this stage of the room (its
+# projects' data keys are opened, nothing is written); the production room's state disk comes with its own key.
+[Unit]
+Description=The room's state
+
+[Mount]
+What=/dev/disk/by-partlabel/bbroom-state
+Where=/srv/bb/state
+Type=ext4
+Options=ro,nosuid,nodev,noexec

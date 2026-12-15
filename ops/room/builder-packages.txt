@@ -1,0 +1,22 @@
+# The builder root's tools (build.sh makes it from the snapshot of pins.env; the image is built inside it, so the host's
+# own versions never reach the image). The stub's build dependencies come on top, by apt-get build-dep.
+mmdebstrap
+squashfs-tools
+cryptsetup-bin
+systemd-ukify
+python3-pefile
+binutils
+dosfstools
+mtools
+e2fsprogs
+build-essential
+zstd
+cpio
+gzip
+kmod
+dpkg-dev
+git
+ca-certificates
+curl
+xz-utils
+python3
